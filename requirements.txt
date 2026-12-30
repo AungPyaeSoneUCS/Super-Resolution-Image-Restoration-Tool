@@ -1,0 +1,19 @@
+# Tested on Python 3.10+ (including 3.14). Compatible version ranges keep
+# installation flexible across CUDA / MPS / CPU environments.
+torch>=2.1.0
+torchvision>=0.16.0
+diffusers>=0.25.0,<0.44
+kornia>=0.7.4                 # required by newer diffusers guiders import
+transformers>=4.35.0
+accelerate>=0.25.0
+peft>=0.7.0
+lpips>=0.1.4
+scikit-image>=0.22.0
+scipy>=1.11.0
+pillow>=10.0.0
+pyyaml>=6.0
+streamlit>=1.45.0
+pandas>=2.0.0
+matplotlib>=3.7.0
+tqdm>=4.65.0
+numpy>=1.24.0

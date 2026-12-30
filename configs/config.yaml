@@ -1,0 +1,106 @@
+# ==============================================================================
+# LDM-SR Super-Resolution & Image Restoration Tool
+# Based on "High-Resolution Image Synthesis with Latent Diffusion Models"
+# (Rombach et al., CVPR 2022)
+# ==============================================================================
+
+project:
+  name: ldm-sr-restoration
+  seed: 42
+  output_dir: outputs
+  # Pretrained LDM-SR (f=4 VQ-VAE first stage + conditional U-Net, 4x SR)
+  model_id: CompVis/ldm-super-resolution-4x-openimages
+  device: auto                 # auto | cuda | mps | cpu
+  precision: auto              # auto -> fp16 on cuda, fp32 on cpu/mps
+  enable_xformers: false       # set true if xformers is installed
+  attention_slicing: auto      # auto -> enabled when not using xformers
+  hf_cache_dir: null           # optional local HF cache directory
+
+data:
+  # ---- Dataset A: training / validation (e.g. DIV2K) -----------------------
+  dataset_a:
+    root: data/dataset_a
+    train_hr: data/dataset_a/train_hr
+    train_lr: data/dataset_a/train_lr
+    val_hr: data/dataset_a/val_hr
+    val_lr: data/dataset_a/val_lr
+    # Point these to already-downloaded HR images (e.g. DIV2K_train_HR) to use
+    # real data. Leave null to use the built-in synthetic image generator.
+    source_train_hr: null
+    source_val_hr: null
+    hr_size: 256                # HR 256x256 -> LR 64x64 (or 512 -> 128)
+    lr_scale: 4
+  # ---- Dataset B: cross-dataset test set (e.g. Set5 / Set14 / Urban100) -----
+  dataset_b:
+    root: data/dataset_b
+    test_hr: data/dataset_b/test_hr
+    test_lr: data/dataset_b/test_lr
+    source_test_hr: null
+    hr_size: 256
+    lr_scale: 4
+  # ---- Degradation pipeline ------------------------------------------------
+  degradation:
+    mode: bicubic               # bicubic | bsr
+    bicubic:
+      interpolation: bicubic    # PIL: bicubic | lanczos | bilinear
+      jpeg_quality: null        # e.g. 90 to add mild JPEG compression
+    bsr:                        # real-world / BSR-style degradation
+      blur_prob: 0.6
+      blur_kernel_range: [3, 7]
+      blur_sigma_range: [0.5, 2.0]
+      noise_prob: 0.5
+      noise_std_range: [0.0, 0.03]
+      jpeg_prob: 0.5
+      jpeg_quality_range: [60, 95]
+  # ---- Dummy / synthetic fallback -----------------------------------------
+  synthetic:
+    enabled: true
+    num_train: 8
+    num_val: 2
+    num_test_b: 4
+
+model:
+  scale_factor: 4               # VQ-VAE downsampling factor f = 4
+  variant: fp16                 # fp16 (smaller/faster) | null (full fp32 weights)
+  ddim_steps: [20, 50, 100]
+  default_ddim_steps: 50
+  eta: 0.0                      # 0.0 = deterministic DDIM
+  sample_batch_size: 1
+
+train:
+  fine_tune_mode: lora          # lora | full
+  epochs: 10
+  batch_size: 1
+  gradient_accumulation_steps: 1
+  learning_rate: 1.0e-4
+  weight_decay: 0.0
+  max_train_samples: null
+  num_workers: 0
+  amp: auto                     # auto -> fp16 autocast on cuda
+  gradient_checkpointing: false
+  # LoRA settings (used when fine_tune_mode == lora)
+  lora_r: 4
+  lora_alpha: 4
+  lora_dropout: 0.05
+  lora_target_modules: ["to_q", "to_k", "to_v", "to_out.0"]
+  # Validation / checkpointing
+  val_interval: 1
+  val_samples: 2
+  checkpoint_interval: 1
+  select_metric: psnr           # psnr | lpips (lower is better for lpips)
+  log_every: 10
+
+eval:
+  steps: [20, 50, 100]
+  batch_size: 1
+  compute_lpips: true
+  compute_fid: false            # optional; needs >= fid_min_samples images
+  fid_min_samples: 20
+  fid_feature_extractor: resnet18   # resnet18 | inception
+  fid_batch_size: 8
+  output_csv: outputs/metrics_report.csv
+  save_samples: true
+
+app:
+  default_steps: 50
+  max_upload_size_mb: 50
