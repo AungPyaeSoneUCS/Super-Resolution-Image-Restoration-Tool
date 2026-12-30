@@ -140,6 +140,24 @@ class LDMSRModel:
     # ------------------------------------------------------------------ #
     # Inference / restoration
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _pad_to_multiple(x: torch.Tensor, multiple: int = 32) -> tuple[torch.Tensor, tuple[int, int]]:
+        """Pad (N,C,H,W) tensor on bottom/right so H and W are divisible by ``multiple``.
+
+        Returns the padded tensor and the original (H, W) for later cropping.
+        """
+        _, _, h, w = x.shape
+        pad_h = (multiple - h % multiple) % multiple
+        pad_w = (multiple - w % multiple) % multiple
+        if pad_h == 0 and pad_w == 0:
+            return x, (h, w)
+        # Pad: (left, right, top, bottom). Reflect requires pad < dim size.
+        mode = "reflect"
+        if h <= pad_h or w <= pad_w:
+            mode = "replicate"
+        x = torch.nn.functional.pad(x, (0, pad_w, 0, pad_h), mode=mode)
+        return x, (h, w)
+
     @torch.no_grad()
     def restore(
         self,
@@ -149,14 +167,23 @@ class LDMSRModel:
         generator: torch.Generator | None = None,
         output_type: str = "pil",
     ) -> Any:
-        """Run DDIM sampling conditioned on ``image`` (LR), returning 4x HR output."""
+        """Run DDIM sampling conditioned on ``image`` (LR), returning 4x HR output.
+
+        Inputs with spatial sizes not divisible by 32 are reflect-padded before
+        inference and cropped back to the original 4x size after decoding.
+        """
         if isinstance(image, Image.Image):
             image = pil_to_tensor(image, device=self.device, dtype=self.dtype)
         elif isinstance(image, torch.Tensor):
             image = image.to(device=self.device, dtype=self.dtype)
+            if image.ndim == 3:
+                image = image.unsqueeze(0)
         else:
             raise TypeError("image must be a PIL.Image or torch.Tensor")
-        return self.pipe(
+
+        image, (orig_h, orig_w) = self._pad_to_multiple(image, multiple=32)
+
+        out = self.pipe(
             image=image,
             num_inference_steps=int(num_inference_steps),
             eta=float(eta),
@@ -164,6 +191,20 @@ class LDMSRModel:
             output_type=output_type,
             return_dict=True,
         ).images
+
+        target_h, target_w = orig_h * 4, orig_w * 4
+        if output_type == "pil":
+            return [img.crop((0, 0, target_w, target_h)) if img.size != (target_w, target_h) else img for img in out]
+        if isinstance(out, torch.Tensor) and out.shape[-2:] != (target_h, target_w):
+            return out[..., :target_h, :target_w]
+        # numpy output: (B, H, W, C)
+        try:
+            import numpy as _np
+            if isinstance(out, _np.ndarray) and out.shape[-3:-1] != (target_h, target_w):
+                return out[..., :target_h, :target_w, :]
+        except Exception:
+            pass
+        return out
 
     # ------------------------------------------------------------------ #
     # LoRA / checkpoint handling

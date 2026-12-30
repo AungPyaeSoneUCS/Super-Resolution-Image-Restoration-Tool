@@ -17,3 +17,8 @@ outputs/metrics/*
 outputs/metrics_report.csv
 outputs/train_log.csv
 *.log
+
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
