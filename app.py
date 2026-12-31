@@ -27,10 +27,10 @@ from src.utils import (
     to_pil,
 )
 
-st.set_page_config(page_title="LDM-SR Restoration Tool", page_icon="🖼️", layout="wide")
+st.set_page_config(page_title="LDM-SR Image Restoration", page_icon=":material/auto_awesome:", layout="wide")
 
 
-@st.cache_resource(show_spinner="Loading pretrained LDM-SR pipeline ...")
+@st.cache_resource(show_spinner=False)
 def _load_model(
     model_id: str,
     checkpoint: str | None,
@@ -63,16 +63,54 @@ def _split_comparison(before: Image.Image, after: Image.Image, ratio: float) -> 
     return canvas
 
 
+def _resize_to_scale(image: Image.Image, scale_factor: int) -> Image.Image:
+    """Resize the pretrained model's 4x result to the selected output scale."""
+    target_size = (image.width // 4 * scale_factor, image.height // 4 * scale_factor)
+    if image.size == target_size:
+        return image
+    return image.resize(target_size, Image.Resampling.LANCZOS)
+
+
+def _format_file_size(size_bytes: int) -> str:
+    """Format an image size for the input and output detail panels."""
+    size = float(size_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{int(size)} B" if unit == "B" else f"{size:.2f} {unit}"
+        size /= 1024
+    return f"{size:.2f} GB"
+
+
+def _image_to_png_bytes(image: Image.Image) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _render_workflow_steps(current_step: int, completed: bool = False) -> None:
+    steps = (
+        ("Add your image", "Upload one photo to restore."),
+        ("Restore", "Run the selected super-resolution model."),
+        ("Compare and save", "Review the result and download a PNG."),
+    )
+    columns = st.columns(3)
+    for index, (column, (title, description)) in enumerate(zip(columns, steps), start=1):
+        state = "Complete" if completed or index < current_step else "Current" if index == current_step else "Next"
+        with column.container(border=True):
+            st.caption(f"Step {index} · {state}")
+            st.markdown(f"**{title}**")
+            st.caption(description)
+
+
 def main() -> None:
     cfg = load_config()
     app_cfg = cfg.get("app", {})
     steps_options = [int(s) for s in cfg.get("model", {}).get("ddim_steps", [20, 50, 100])]
     max_mb = float(app_cfg.get("max_upload_size_mb", 50))
 
-    st.title("🖼️ Super-Resolution & Image Restoration (LDM-SR)")
+    st.title("Super-resolution image restoration", icon=":material/auto_awesome:")
     st.caption(
-        "Latent Diffusion Super-Resolution — Rombach et al., CVPR 2022 · "
-        "frozen f=4 VQ-VAE autoencoder + conditional denoising U-Net"
+        "Restore one low-resolution or blurry photo, inspect the before-and-after result, and save it as a PNG."
     )
 
     # ------------------------------------------------------------------ #
@@ -105,9 +143,20 @@ def main() -> None:
     )
     eta = st.sidebar.slider("DDIM eta (stochasticity)", 0.0, 1.0, float(cfg.get("model", {}).get("eta", 0.0)), 0.1)
     seed = st.sidebar.number_input("Random seed", min_value=0, max_value=2**31 - 1, value=int(cfg["project"].get("seed", 42)))
+    scale_options = [2, 4, 6, 8, 16]
+    configured_scale = int(cfg["data"]["dataset_a"].get("lr_scale", 4))
+    default_scale = configured_scale if configured_scale in scale_options else 4
+    selected_scale = st.sidebar.segmented_control(
+        "Output scale factor (f)",
+        options=[f"f={factor}" for factor in scale_options],
+        default=f"f={default_scale}",
+        key="output_scale_factor",
+    )
+    scale_factor = int((selected_scale or f"f={default_scale}").split("=", 1)[1])
+    st.sidebar.caption("The pretrained model is native f=4; other factors resize its 4× output.")
 
     st.sidebar.header("Degradation Simulator")
-    simulate = st.sidebar.toggle("Simulate 4x degradation → restore", value=False)
+    simulate = st.sidebar.toggle("Simulate degradation → restore", value=False)
     sim_mode = st.sidebar.selectbox("Degradation mode", ["bicubic", "bsr"], disabled=not simulate)
     view_mode = st.sidebar.radio("Comparison view", ["Side by side", "Interactive slider"])
 
@@ -121,15 +170,25 @@ def main() -> None:
     # Uploads
     # ------------------------------------------------------------------ #
     upload_label = (
-        "Upload a clean/high-res image to degrade (PNG, JPG)"
+        "Choose one clean/high-resolution image to degrade"
         if simulate
-        else "Upload a low-resolution or blurry image (PNG, JPG)"
+        else "Choose one low-resolution or blurry image"
     )
-    uploaded = st.file_uploader(upload_label, type=["png", "jpg", "jpeg", "bmp", "webp"], key=f"input_{simulate}")
-    gt_uploaded = st.file_uploader("Optional Ground Truth (HR) image for live metrics", type=["png", "jpg", "jpeg"], key="gt")
+    st.subheader("1. Add your image")
+    uploaded = st.file_uploader(
+        upload_label,
+        type=["png", "jpg", "jpeg", "bmp", "webp"],
+        accept_multiple_files=False,
+        key=f"input_{simulate}",
+    )
+    with st.expander("Optional ground-truth image for quality metrics", icon=":material/analytics:"):
+        gt_uploaded = st.file_uploader("Ground-truth image (PNG or JPG)", type=["png", "jpg", "jpeg"], key="gt")
 
     if uploaded is not None and uploaded.size > max_mb * 1024 * 1024:
         st.error(f"Upload exceeds the {max_mb:.0f} MB limit.")
+        st.stop()
+    if gt_uploaded is not None and gt_uploaded.size > max_mb * 1024 * 1024:
+        st.error(f"Ground-truth image exceeds the {max_mb:.0f} MB limit.")
         st.stop()
 
     lr_image: Image.Image | None = None
@@ -137,13 +196,17 @@ def main() -> None:
     if uploaded is not None:
         try:
             raw = ensure_rgb(Image.open(io.BytesIO(uploaded.getvalue())))
+            uploaded_dimensions = raw.size
             if simulate:
-                # Align to multiple of 4 before degradation so LR -> HR is exact.
-                w, h = (raw.width - raw.width % 4), (raw.height - raw.height % 4)
-                clean = raw.crop((0, 0, max(4, w), max(4, h)))
+                # Align to the selected scale so LR -> HR dimensions are exact.
+                w = raw.width - raw.width % scale_factor
+                h = raw.height - raw.height % scale_factor
+                if w == 0 or h == 0:
+                    raise ValueError(f"Image must be at least {scale_factor} pixels wide and high.")
+                clean = raw.crop((0, 0, w, h))
                 lr_image = degrade_image(
                     clean,
-                    scale=int(cfg["data"]["dataset_a"].get("lr_scale", 4)),
+                    scale=scale_factor,
                     mode=sim_mode,
                     degradation_cfg=cfg["data"]["degradation"],
                     seed=int(seed),
@@ -162,16 +225,58 @@ def main() -> None:
             st.error(f"Could not read ground-truth image: {exc}")
 
     if lr_image is None:
-        st.info("Upload an image to get started, or use the sidebar to choose a fine-tuned checkpoint and sampling steps.")
+        _render_workflow_steps(1)
+        st.info("Drop an image above or choose a file to begin. One image is processed at a time.")
         return
 
-    scale = int(cfg["data"]["dataset_a"].get("lr_scale", 4))
-    st.write(f"**Input (LR):** {lr_image.width} × {lr_image.height} px  →  expected output ≈ {lr_image.width * scale} × {lr_image.height * scale} px")
+    st.subheader("Original image")
+    preview_column, details_column = st.columns([1.5, 1], vertical_alignment="top")
+    preview_column.image(
+        raw,
+        caption="Uploaded source photo",
+        width="stretch",
+        alt="Uploaded source photo before optional degradation for restoration.",
+    )
+    with details_column.container(border=True):
+        details_left, details_right = st.columns(2)
+        details_left.metric("File name", Path(uploaded.name).name)
+        details_left.metric("Format", (uploaded.type or Path(uploaded.name).suffix.lstrip(".") or "Unknown").split("/")[-1].upper())
+        details_right.metric("File size", _format_file_size(uploaded.size))
+        details_left.metric("Uploaded dimensions", f"{uploaded_dimensions[0]} × {uploaded_dimensions[1]} px")
+        details_right.metric("Model input dimensions", f"{lr_image.width} × {lr_image.height} px")
 
-    result_signature = (uploaded.file_id, simulate, sim_mode, steps, checkpoint, int(seed), float(eta))
-    if st.button("🚀 Restore Image", type="primary"):
+    st.caption(
+        f"Expected output: {lr_image.width * scale_factor} × {lr_image.height * scale_factor} px "
+        f"at f={scale_factor}."
+    )
+
+    result_signature = (
+        uploaded.file_id,
+        simulate,
+        sim_mode,
+        scale_factor,
+        steps,
+        checkpoint,
+        str(cfg["project"]["model_id"]),
+        device_pref,
+        precision,
+        enable_xformers,
+        attention_slicing,
+        int(seed),
+        float(eta),
+    )
+    existing_pred = st.session_state.get("pred")
+    result_ready = existing_pred is not None and st.session_state.get("sig") == result_signature
+    _render_workflow_steps(3 if result_ready else 2, completed=result_ready)
+
+    st.subheader("2. Restore image")
+    if st.button("Restore image", icon=":material/auto_awesome:", type="primary", width="stretch", key="restore_image"):
+        st.session_state.pop("pred", None)
+        processing_status = st.status("Step 1 of 3 · preparing the image", expanded=True)
         try:
-            with st.spinner("Loading model ..."):
+            with processing_status:
+                st.write("Step 1 of 3 · Input image checked and ready.")
+                st.write("Step 2 of 3 · Loading the restoration model. Weights download on first use if needed.")
                 model = _load_model(
                     model_id=str(cfg["project"]["model_id"]),
                     checkpoint=checkpoint,
@@ -180,16 +285,19 @@ def main() -> None:
                     enable_xformers=enable_xformers,
                     attention_slicing="auto" if attention_slicing == "auto" else (attention_slicing == "on"),
                 )
-            generator = torch.Generator(device=model.device).manual_seed(int(seed))
-            start = time.perf_counter()
-            with st.spinner(f"Running DDIM sampling ({steps} steps) ..."):
+                processing_status.update(label=f"Step 3 of 3 · restoring image ({steps} DDIM steps)", state="running")
+                generator = torch.Generator(device=model.device).manual_seed(int(seed))
+                start = time.perf_counter()
                 pred = to_pil(model.restore(lr_image, num_inference_steps=steps, eta=eta, generator=generator)[0])
-            inference_time = time.perf_counter() - start
+                pred = _resize_to_scale(pred, scale_factor)
+                inference_time = time.perf_counter() - start
 
-            st.session_state["pred"] = pred
-            st.session_state["sig"] = result_signature
-            st.session_state["time"] = inference_time
+                processing_status.update(label="Restoration complete", state="complete", expanded=False)
+                st.session_state["pred"] = pred
+                st.session_state["sig"] = result_signature
+                st.session_state["time"] = inference_time
         except Exception as exc:
+            processing_status.update(label="Restoration failed", state="error", expanded=True)
             st.error(f"Restoration failed: {exc}")
             with st.expander("Traceback"):
                 import traceback
@@ -205,32 +313,75 @@ def main() -> None:
     # ------------------------------------------------------------------ #
     # Results: comparison view + optional live metrics
     # ------------------------------------------------------------------ #
-    st.subheader("Before / After Comparison")
+    st.subheader("3. Compare and download")
+    output_bytes = _image_to_png_bytes(pred)
+    output_file_name = "ldm_sr_restored.png"
+    result_columns = st.columns(2)
+    with result_columns[0].container(border=True):
+        st.subheader("Original image")
+        st.image(
+            lr_image,
+            caption="Input to LDM-SR",
+            width="stretch",
+            alt="Uploaded low-resolution or degraded image used as model input.",
+        )
+        st.metric("Input dimensions", f"{lr_image.width} × {lr_image.height} px")
+        st.metric("Input file size", _format_file_size(uploaded.size))
+    with result_columns[1].container(border=True):
+        st.subheader("Restored output")
+        st.image(
+            pred,
+            caption=f"LDM-SR · {steps} steps · {inference_time:.2f} s",
+            width="stretch",
+            alt=f"Model-restored image at f={scale_factor} output scale.",
+        )
+        st.metric("Output file name", output_file_name)
+        st.metric("Output dimensions", f"{pred.width} × {pred.height} px")
+        st.metric("Output format", "PNG")
+        st.metric("Output file size", _format_file_size(len(output_bytes)))
+        st.download_button(
+            "Download restored image (PNG)",
+            data=output_bytes,
+            file_name=output_file_name,
+            mime="image/png",
+            icon=":material/download:",
+            width="stretch",
+            key="download_restored_image",
+        )
 
     if view_mode == "Interactive slider":
-        split = st.slider("Drag to compare LR ↔ Restored", 0, 100, 50)
-        st.image(_split_comparison(lr_image, pred, split / 100.0), width="stretch", caption="Left: LR / Before  ·  Right: Restored / After")
-    else:
-        cols = st.columns(2)
-        cols[0].image(lr_image, caption="Before (LR / Degraded)", width="stretch")
-        cols[1].image(pred, caption=f"After (LDM-SR · {steps} steps · {inference_time:.2f}s)", width="stretch")
+        st.subheader("Interactive comparison")
+        split = st.slider("Compare input and restored image", 0, 100, 50)
+        st.image(
+            _split_comparison(lr_image, pred, split / 100.0),
+            width="stretch",
+            caption="Move the divider to compare the input on the left with the restored output on the right.",
+            alt="Interactive split view of the input photo and restored output.",
+        )
 
     if gt_image is not None:
-        st.subheader("Ground Truth & Live Metrics")
-        gt_cols = st.columns(3)
-        gt_cols[0].image(gt_image, caption="Ground Truth (HR)", width="stretch")
-        gt_cols[1].image(pred, caption="Prediction", width="stretch")
-        with st.spinner("Computing PSNR / SSIM / LPIPS ..."):
+        st.subheader("Ground truth and quality metrics")
+        gt_cols = st.columns(2)
+        gt_cols[0].image(
+            gt_image,
+            caption="Ground Truth (HR)",
+            width="stretch",
+            alt="High-resolution reference image used to calculate quality metrics.",
+        )
+        gt_cols[1].image(
+            pred,
+            caption="Prediction",
+            width="stretch",
+            alt="Restored prediction compared with the high-resolution reference.",
+        )
+        with st.status("Computing PSNR / SSIM / LPIPS ...", expanded=True) as metrics_status:
             scores = compute_pair_metrics(gt_image, pred, with_lpips=True, lpips_device="cpu")
+            metrics_status.update(label="Quality metrics complete", state="complete", expanded=False)
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("PSNR (dB) ↑", f"{scores['psnr']:.2f}")
         m2.metric("SSIM ↑", f"{scores['ssim']:.4f}")
         m3.metric("LPIPS ↓", f"{scores.get('lpips', float('nan')):.4f}")
         m4.metric("Inference Time", f"{inference_time:.2f} s")
-
-    buf = io.BytesIO()
-    pred.save(buf, format="PNG")
-    st.download_button("⬇️ Download restored image (PNG)", data=buf.getvalue(), file_name="ldm_sr_restored.png", mime="image/png")
 
 
 if __name__ == "__main__":

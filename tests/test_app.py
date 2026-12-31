@@ -1,0 +1,53 @@
+from __future__ import annotations
+
+import io
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+from streamlit.testing.v1 import AppTest
+
+APP_PATH = Path(__file__).resolve().parents[1] / "app.py"
+
+
+class _FakeModel:
+    device = "cpu"
+
+    def restore(self, image: Image.Image, **_: object) -> list[Image.Image]:
+        return [image.resize((image.width * 4, image.height * 4))]
+
+
+def _sample_png() -> bytes:
+    payload = io.BytesIO()
+    Image.new("RGB", (8, 8), (30, 60, 90)).save(payload, format="PNG")
+    return payload.getvalue()
+
+
+def _run_with_sample_upload() -> AppTest:
+    app = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    app.file_uploader(key="input_False").upload("sample.png", _sample_png()).run()
+    return app
+
+
+class ImageRestorationUiTests(unittest.TestCase):
+    def test_upload_shows_image_details_and_workflow_steps(self) -> None:
+        app = _run_with_sample_upload()
+
+        self.assertFalse(app.exception)
+        self.assertIn("1. Add your image", [item.value for item in app.subheader])
+        self.assertIn("Original image", [item.value for item in app.subheader])
+        self.assertTrue(any(item.label == "File name" and item.value == "sample.png" for item in app.metric))
+        self.assertTrue(any(item.label == "Model input dimensions" and item.value == "8 × 8 px" for item in app.metric))
+
+    def test_restoration_shows_output_details_and_download(self) -> None:
+        with patch("src.model.LDMSRModel.from_config", return_value=_FakeModel()):
+            app = _run_with_sample_upload()
+            app.button(key="restore_image").click().run()
+
+        self.assertFalse(app.exception)
+        self.assertIn("Restored output", [item.value for item in app.subheader])
+        self.assertTrue(any(item.label == "Output file name" and item.value == "ldm_sr_restored.png" for item in app.metric))
+        self.assertTrue(any(item.label == "Output dimensions" and item.value == "32 × 32 px" for item in app.metric))
+        self.assertTrue(any(item.label == "Output format" and item.value == "PNG" for item in app.metric))
+        self.assertTrue(app.get("download_button"))
