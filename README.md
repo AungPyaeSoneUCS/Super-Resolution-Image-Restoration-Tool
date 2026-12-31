@@ -284,7 +284,7 @@ streamlit run app.py
 
 Open the local URL shown in the terminal (usually `http://localhost:8501`).
 
-**UI workflow:** (1) upload one LR/blurry image and review its filename, format, dimensions, and size; (2) restore it with the selected model and sampling options; (3) compare the original and restored previews, inspect output dimensions/PNG size, and download the restored image. The sidebar retains baseline/fine-tuned checkpoints, DDIM steps `20/50/100`, output scale, degradation simulation (`bicubic`/`bsr`), and side-by-side or interactive comparison. An optional ground-truth upload enables live PSNR/SSIM/LPIPS metrics and inference time.
+**UI workflow:** (1) upload one LR/blurry image and review its filename, format, dimensions, and size; (2) restore it with the selected model and sampling options; (3) compare the original and restored previews, inspect output dimensions/PNG size, and download the restored image. The sidebar keeps the `20`, `50`, and `100` DDIM presets visible and offers a custom count from `1` to `1,000`, along with model/checkpoint selection, output scale, degradation simulation (`bicubic`/`bsr`), and side-by-side or interactive comparison. An optional ground-truth upload enables live PSNR/SSIM/LPIPS metrics and inference time.
 
 ---
 

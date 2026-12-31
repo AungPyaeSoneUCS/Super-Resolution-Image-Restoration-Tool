@@ -145,7 +145,10 @@ def _render_workflow_steps(states: tuple[str, str, str], sampling_steps: int) ->
 def main() -> None:
     cfg = load_config()
     app_cfg = cfg.get("app", {})
-    steps_options = [int(s) for s in cfg.get("model", {}).get("ddim_steps", [20, 50, 100])]
+    steps_options = [int(step) for step in cfg.get("model", {}).get("ddim_steps", [20, 50, 100])]
+    steps_options = [step for step in steps_options if 1 <= step <= 1000] or [20, 50, 100]
+    configured_default_steps = int(app_cfg.get("default_steps", 50))
+    default_steps = configured_default_steps if 1 <= configured_default_steps <= 1000 else steps_options[0]
     max_mb = float(app_cfg.get("max_upload_size_mb", 50))
 
     st.title("Super-resolution image restoration", icon=":material/auto_awesome:")
@@ -156,51 +159,90 @@ def main() -> None:
     # ------------------------------------------------------------------ #
     # Sidebar controls
     # ------------------------------------------------------------------ #
-    st.sidebar.header("Model and sampling")
-    model_choice = st.sidebar.radio("Model selection", ["Pretrained Baseline", "Fine-Tuned Checkpoint"])
-
-    checkpoint: str | None = None
-    if model_choice == "Fine-Tuned Checkpoint":
-        available = list_checkpoints()
-        labels = [str(p.relative_to(Path.cwd())) if str(p).startswith(str(Path.cwd())) else str(p) for p in available]
-        choices = labels + ["Custom path..."]
-        selected = st.sidebar.selectbox("Checkpoint", choices, index=0 if labels else 0)
-        if selected == "Custom path...":
-            checkpoint = st.sidebar.text_input("Checkpoint path", value="outputs/checkpoints/best")
-        elif labels:
-            checkpoint = str(available[choices.index(selected)])
-        if not available:
-            st.sidebar.info("No fine-tuned checkpoints found yet. Run `scripts/train_finetune.py` first.")
-        elif checkpoint and not Path(checkpoint).exists():
-            st.sidebar.warning(f"Checkpoint not found: {checkpoint}")
-
-    steps = int(
-        st.sidebar.select_slider(
-            "DDIM Sampling Steps",
-            options=steps_options,
-            value=int(app_cfg.get("default_steps", 50)) if int(app_cfg.get("default_steps", 50)) in steps_options else steps_options[0],
+    with st.sidebar.container(border=True):
+        st.subheader("Model and sampling", icon=":material/tune:")
+        model_options = {"Pretrained": "Pretrained Baseline", "Fine-tuned": "Fine-Tuned Checkpoint"}
+        selected_model = st.segmented_control(
+            "Model selection",
+            options=list(model_options),
+            default="Pretrained",
+            key="model_selection",
+            width="stretch",
         )
-    )
-    eta = st.sidebar.slider("DDIM eta (stochasticity)", 0.0, 1.0, float(cfg.get("model", {}).get("eta", 0.0)), 0.1)
-    seed = st.sidebar.number_input("Random seed", min_value=0, max_value=2**31 - 1, value=int(cfg["project"].get("seed", 42)))
-    scale_options = [2, 4, 6, 8, 16]
-    configured_scale = int(cfg["data"]["dataset_a"].get("lr_scale", 4))
-    default_scale = configured_scale if configured_scale in scale_options else 4
-    selected_scale = st.sidebar.segmented_control(
-        "Output scale factor (f)",
-        options=[f"f={factor}" for factor in scale_options],
-        default=f"f={default_scale}",
-        key="output_scale_factor",
-    )
-    scale_factor = int((selected_scale or f"f={default_scale}").split("=", 1)[1])
-    st.sidebar.caption("The pretrained model is native f=4; other factors resize its 4× output.")
+        model_choice = model_options.get(selected_model or "Pretrained", "Pretrained Baseline")
 
-    st.sidebar.header("Degradation simulator")
-    simulate = st.sidebar.toggle("Simulate degradation → restore", value=False)
-    sim_mode = st.sidebar.selectbox("Degradation mode", ["bicubic", "bsr"], disabled=not simulate)
-    view_mode = st.sidebar.radio("Comparison view", ["Side by side", "Interactive slider"])
+        checkpoint: str | None = None
+        if model_choice == "Fine-Tuned Checkpoint":
+            available = list_checkpoints()
+            labels = [str(p.relative_to(Path.cwd())) if str(p).startswith(str(Path.cwd())) else str(p) for p in available]
+            choices = labels + ["Custom path..."]
+            selected = st.selectbox("Checkpoint", choices, index=0 if labels else 0)
+            if selected == "Custom path...":
+                checkpoint = st.text_input("Checkpoint path", value="outputs/checkpoints/best")
+            elif labels:
+                checkpoint = str(available[choices.index(selected)])
+            if not available:
+                st.info("No fine-tuned checkpoints found yet. Run `scripts/train_finetune.py` first.")
+            elif checkpoint and not Path(checkpoint).exists():
+                st.warning(f"Checkpoint not found: {checkpoint}")
 
-    with st.sidebar.expander("Advanced (device / attention)"):
+        step_choice = st.segmented_control(
+            "DDIM sampling steps",
+            options=[*(str(step) for step in steps_options), "Custom"],
+            default=str(default_steps) if default_steps in steps_options else "Custom",
+            key="ddim_steps_choice",
+            width="stretch",
+        )
+        if step_choice == "Custom":
+            steps = int(
+                st.number_input(
+                    "Custom step count",
+                    min_value=1,
+                    max_value=1000,
+                    value=default_steps,
+                    step=1,
+                    key="custom_ddim_steps",
+                )
+            )
+            st.caption("Choose 1–1,000 steps. More steps take longer.")
+        else:
+            steps = int(step_choice or steps_options[0])
+
+        eta = st.slider("DDIM eta (stochasticity)", 0.0, 1.0, float(cfg.get("model", {}).get("eta", 0.0)), 0.1)
+        seed = st.number_input("Random seed", min_value=0, max_value=2**31 - 1, value=int(cfg["project"].get("seed", 42)))
+        scale_options = [2, 4, 6, 8, 16]
+        configured_scale = int(cfg["data"]["dataset_a"].get("lr_scale", 4))
+        default_scale = configured_scale if configured_scale in scale_options else 4
+        selected_scale = st.segmented_control(
+            "Output scale factor (f)",
+            options=[f"f={factor}" for factor in scale_options],
+            default=f"f={default_scale}",
+            key="output_scale_factor",
+            width="stretch",
+        )
+        scale_factor = int((selected_scale or f"f={default_scale}").split("=", 1)[1])
+        st.caption("The pretrained model is native f=4; other factors resize its 4× output.")
+
+    with st.sidebar.container(border=True):
+        st.subheader("Degradation and comparison", icon=":material/compare:")
+        simulate = st.toggle("Simulate degradation → restore", value=False)
+        sim_mode = st.segmented_control(
+            "Degradation mode",
+            ["bicubic", "bsr"],
+            default="bicubic",
+            disabled=not simulate,
+            key="degradation_mode",
+            width="stretch",
+        )
+        view_mode = st.segmented_control(
+            "Comparison view",
+            ["Side by side", "Interactive slider"],
+            default="Side by side",
+            key="comparison_view",
+            width="stretch",
+        )
+
+    with st.sidebar.expander("Advanced settings", icon=":material/settings:"):
         device_pref = st.selectbox("Device", ["auto", "cuda", "mps", "cpu"], index=0)
         precision = st.selectbox("Precision", ["auto", "fp16", "bf16", "fp32"], index=0)
         enable_xformers = st.checkbox("xFormers attention", value=bool(cfg["project"].get("enable_xformers", False)))

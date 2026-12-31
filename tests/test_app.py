@@ -15,7 +15,11 @@ APP_PATH = Path(__file__).resolve().parents[1] / "app.py"
 class _FakeModel:
     device = "cpu"
 
-    def restore(self, image: Image.Image, **_: object) -> list[Image.Image]:
+    def __init__(self) -> None:
+        self.last_num_inference_steps: int | None = None
+
+    def restore(self, image: Image.Image, **kwargs: object) -> list[Image.Image]:
+        self.last_num_inference_steps = kwargs.get("num_inference_steps")
         return [image.resize((image.width * 4, image.height * 4))]
 
 
@@ -93,3 +97,18 @@ class ImageRestorationUiTests(unittest.TestCase):
             self.assertEqual(downloaded.format, "PNG")
             self.assertEqual(downloaded.size, (32, 32))
             self.assertEqual(downloaded.getpixel((0, 0)), (30, 60, 90))
+
+    def test_custom_ddim_steps_are_passed_to_the_model(self) -> None:
+        model = _FakeModel()
+        st.cache_resource.clear()
+        try:
+            with patch("src.model.LDMSRModel.from_config", return_value=model):
+                app = _run_with_sample_upload()
+                app.segmented_control(key="ddim_steps_choice").set_value("Custom").run()
+                app.number_input(key="custom_ddim_steps").set_value(73).run()
+                app.button(key="restore_image").click().run()
+        finally:
+            st.cache_resource.clear()
+
+        self.assertFalse(app.exception)
+        self.assertEqual(model.last_num_inference_steps, 73)
