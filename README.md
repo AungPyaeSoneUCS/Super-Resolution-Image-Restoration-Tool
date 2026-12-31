@@ -192,6 +192,22 @@ python -c "import torch, diffusers, streamlit, lpips; print('OK', torch.__versio
 
 > First model load downloads weights from Hugging Face (`CompVis/ldm-super-resolution-4x-openimages`). You can set `project.hf_cache_dir` in `configs/config.yaml` to control cache location.
 
+### 8) Run the UI tests
+
+Run the headless UI tests with:
+
+```bash
+python -m unittest discover -s tests -p "test_app.py" -v
+```
+
+The browser-level download test uses a fake restoration model and does not download model weights. Install its optional dependency and Chromium first:
+
+```bash
+python -m pip install -r requirements-browser-test.txt
+python -m playwright install chromium
+python -m unittest discover -s tests -p "test_browser_download.py" -v
+```
+
 ---
 
 ## 🚀 Usage

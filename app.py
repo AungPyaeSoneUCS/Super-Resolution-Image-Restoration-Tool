@@ -345,6 +345,7 @@ def main() -> None:
             file_name=output_file_name,
             mime="image/png",
             icon=":material/download:",
+            on_click="ignore",
             width="stretch",
             key="download_restored_image",
         )

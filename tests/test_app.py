@@ -51,3 +51,22 @@ class ImageRestorationUiTests(unittest.TestCase):
         self.assertTrue(any(item.label == "Output dimensions" and item.value == "32 × 32 px" for item in app.metric))
         self.assertTrue(any(item.label == "Output format" and item.value == "PNG" for item in app.metric))
         self.assertTrue(app.get("download_button"))
+
+    def test_download_uses_valid_png_without_rerunning(self) -> None:
+        with patch("streamlit.download_button") as download_button:
+            with patch("src.model.LDMSRModel.from_config", return_value=_FakeModel()):
+                app = _run_with_sample_upload()
+                app.button(key="restore_image").click().run()
+
+        self.assertFalse(app.exception)
+        download_button.assert_called_once()
+        download_options = download_button.call_args.kwargs
+        self.assertEqual(download_options.get("on_click"), "ignore")
+        self.assertEqual(download_options["file_name"], "ldm_sr_restored.png")
+        self.assertEqual(download_options["mime"], "image/png")
+
+        with Image.open(io.BytesIO(download_options["data"])) as downloaded:
+            downloaded.load()
+            self.assertEqual(downloaded.format, "PNG")
+            self.assertEqual(downloaded.size, (32, 32))
+            self.assertEqual(downloaded.getpixel((0, 0)), (30, 60, 90))
