@@ -87,19 +87,59 @@ def _image_to_png_bytes(image: Image.Image) -> bytes:
     return buffer.getvalue()
 
 
-def _render_workflow_steps(current_step: int, completed: bool = False) -> None:
-    steps = (
-        ("Add your image", "Upload one photo to restore."),
-        ("Restore", "Run the selected super-resolution model."),
-        ("Compare and save", "Review the result and download a PNG."),
+def _render_workflow_steps(states: tuple[str, str, str], sampling_steps: int) -> None:
+    step_details = (
+        (
+            "Add your image",
+            "Input image checked and ready.",
+            "Upload one photo to get started.",
+            "The uploaded image could not be validated. Choose another image and try again.",
+        ),
+        (
+            "Load the restoration model",
+            "Loading the restoration model. Weights download on first use if needed.",
+            "Ready to load the restoration model. First-use weights may need to download.",
+            "Model loading failed. Check your connection or model cache, then retry.",
+        ),
+        (
+            "Restore and save",
+            f"Restoring image ({sampling_steps} DDIM steps).",
+            "Waiting for the restoration model to load.",
+            "Restoration failed. Review the error below and retry.",
+        ),
     )
+    status_details = {
+        "complete": ("Complete", "green", ":material/check_circle:"),
+        "active": ("In progress", "blue", ":material/pending:"),
+        "ready": ("Ready", "blue", ":material/play_circle:"),
+        "waiting": ("Waiting", "gray", ":material/schedule:"),
+        "error": ("Error", "red", ":material/error:"),
+    }
     columns = st.columns(3)
-    for index, (column, (title, description)) in enumerate(zip(columns, steps), start=1):
-        state = "Complete" if completed or index < current_step else "Current" if index == current_step else "Next"
-        with column.container(border=True):
-            st.caption(f"Step {index} · {state}")
+    for index, (column, state, (title, active_description, waiting_description, error_description)) in enumerate(
+        zip(columns, states, step_details), start=1
+    ):
+        label, color, icon = status_details[state]
+        description = {
+            "active": active_description,
+            "ready": waiting_description,
+            "waiting": "This step starts when the previous step is complete.",
+            "complete": (
+                "Input image checked and ready."
+                if index == 1
+                else "Restoration model loaded and ready."
+                if index == 2
+                else "Restored image is ready to compare and download."
+            ),
+            "error": error_description,
+        }[state]
+        workflow_key = f"workflow_step_{index}_{''.join(states)}"
+        with column.container(border=True, key=workflow_key):
+            st.badge(f"Step {index} of 3 · {label}", icon=icon, color=color)
             st.markdown(f"**{title}**")
             st.caption(description)
+            if state == "waiting":
+                st.html(f"<style>.st-key-{workflow_key} {{ opacity: 0.55; }}</style>")
 
 
 def main() -> None:
@@ -110,13 +150,13 @@ def main() -> None:
 
     st.title("Super-resolution image restoration", icon=":material/auto_awesome:")
     st.caption(
-        "Restore one low-resolution or blurry photo, inspect the before-and-after result, and save it as a PNG."
+        "Bring a low-resolution or blurry photo into focus, compare the result, and save a restored PNG."
     )
 
     # ------------------------------------------------------------------ #
     # Sidebar controls
     # ------------------------------------------------------------------ #
-    st.sidebar.header("Model & Sampling")
+    st.sidebar.header("Model and sampling")
     model_choice = st.sidebar.radio("Model selection", ["Pretrained Baseline", "Fine-Tuned Checkpoint"])
 
     checkpoint: str | None = None
@@ -155,7 +195,7 @@ def main() -> None:
     scale_factor = int((selected_scale or f"f={default_scale}").split("=", 1)[1])
     st.sidebar.caption("The pretrained model is native f=4; other factors resize its 4× output.")
 
-    st.sidebar.header("Degradation Simulator")
+    st.sidebar.header("Degradation simulator")
     simulate = st.sidebar.toggle("Simulate degradation → restore", value=False)
     sim_mode = st.sidebar.selectbox("Degradation mode", ["bicubic", "bsr"], disabled=not simulate)
     view_mode = st.sidebar.radio("Comparison view", ["Side by side", "Interactive slider"])
@@ -174,17 +214,19 @@ def main() -> None:
         if simulate
         else "Choose one low-resolution or blurry image"
     )
-    st.subheader("1. Add your image")
-    uploaded = st.file_uploader(
-        upload_label,
-        type=["png", "jpg", "jpeg", "bmp", "webp"],
-        accept_multiple_files=False,
-        key=f"input_{simulate}",
-    )
-    with st.expander("Optional ground-truth image for quality metrics", icon=":material/analytics:"):
-        gt_uploaded = st.file_uploader("Ground-truth image (PNG or JPG)", type=["png", "jpg", "jpeg"], key="gt")
+    with st.container(border=True):
+        st.subheader("1. Add your image")
+        uploaded = st.file_uploader(
+            upload_label,
+            type=["png", "jpg", "jpeg", "bmp", "webp"],
+            accept_multiple_files=False,
+            key=f"input_{simulate}",
+        )
+        with st.expander("Optional ground-truth image for quality metrics", icon=":material/analytics:"):
+            gt_uploaded = st.file_uploader("Ground-truth image (PNG or JPG)", type=["png", "jpg", "jpeg"], key="gt")
 
     if uploaded is not None and uploaded.size > max_mb * 1024 * 1024:
+        _render_workflow_steps(("error", "waiting", "waiting"), steps)
         st.error(f"Upload exceeds the {max_mb:.0f} MB limit.")
         st.stop()
     if gt_uploaded is not None and gt_uploaded.size > max_mb * 1024 * 1024:
@@ -215,6 +257,7 @@ def main() -> None:
             else:
                 lr_image = raw
         except Exception as exc:
+            _render_workflow_steps(("error", "waiting", "waiting"), steps)
             st.error(f"Could not read uploaded image: {exc}")
             st.stop()
 
@@ -225,7 +268,7 @@ def main() -> None:
             st.error(f"Could not read ground-truth image: {exc}")
 
     if lr_image is None:
-        _render_workflow_steps(1)
+        _render_workflow_steps(("active", "waiting", "waiting"), steps)
         st.info("Drop an image above or choose a file to begin. One image is processed at a time.")
         return
 
@@ -267,12 +310,19 @@ def main() -> None:
     )
     existing_pred = st.session_state.get("pred")
     result_ready = existing_pred is not None and st.session_state.get("sig") == result_signature
-    _render_workflow_steps(3 if result_ready else 2, completed=result_ready)
+    workflow_steps = st.empty()
+    with workflow_steps.container():
+        states = ("complete", "complete", "complete") if result_ready else ("complete", "ready", "waiting")
+        _render_workflow_steps(states, steps)
 
     st.subheader("2. Restore image")
+    st.caption("The first run may download model weights. Later runs reuse the cached model.")
     if st.button("Restore image", icon=":material/auto_awesome:", type="primary", width="stretch", key="restore_image"):
         st.session_state.pop("pred", None)
-        processing_status = st.status("Step 1 of 3 · preparing the image", expanded=True)
+        active_step = 2
+        with workflow_steps.container():
+            _render_workflow_steps(("complete", "active", "waiting"), steps)
+        processing_status = st.status("Step 2 of 3 · loading the restoration model", expanded=True)
         try:
             with processing_status:
                 st.write("Step 1 of 3 · Input image checked and ready.")
@@ -285,7 +335,11 @@ def main() -> None:
                     enable_xformers=enable_xformers,
                     attention_slicing="auto" if attention_slicing == "auto" else (attention_slicing == "on"),
                 )
+                active_step = 3
+                with workflow_steps.container():
+                    _render_workflow_steps(("complete", "complete", "active"), steps)
                 processing_status.update(label=f"Step 3 of 3 · restoring image ({steps} DDIM steps)", state="running")
+                st.write(f"Step 3 of 3 · Restoring image with {steps} DDIM sampling steps.")
                 generator = torch.Generator(device=model.device).manual_seed(int(seed))
                 start = time.perf_counter()
                 pred = to_pil(model.restore(lr_image, num_inference_steps=steps, eta=eta, generator=generator)[0])
@@ -296,9 +350,14 @@ def main() -> None:
                 st.session_state["pred"] = pred
                 st.session_state["sig"] = result_signature
                 st.session_state["time"] = inference_time
+                with workflow_steps.container():
+                    _render_workflow_steps(("complete", "complete", "complete"), steps)
         except Exception as exc:
-            processing_status.update(label="Restoration failed", state="error", expanded=True)
-            st.error(f"Restoration failed: {exc}")
+            processing_status.update(label=f"Step {active_step} of 3 failed", state="error", expanded=True)
+            failed_states = tuple("complete" if index < active_step else "error" if index == active_step else "waiting" for index in range(1, 4))
+            with workflow_steps.container():
+                _render_workflow_steps(failed_states, steps)
+            st.error(f"Step {active_step} of 3 failed: {exc}", icon=":material/error:")
             with st.expander("Traceback"):
                 import traceback
 
