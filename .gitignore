@@ -9,6 +9,7 @@ data/dataset_a/val_hr/*
 data/dataset_a/val_lr/*
 data/dataset_b/test_hr/*
 data/dataset_b/test_lr/*
+data/dataset_set14/*
 !**/.gitkeep
 outputs/checkpoints/*
 outputs/samples/*
